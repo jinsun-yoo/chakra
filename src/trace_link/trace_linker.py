@@ -11,11 +11,10 @@ from et_replay.execution_trace import (
     EXECUTION_TRACE_THREAD_ANNOTATION,
 )
 from et_replay.execution_trace import Node as PyTorchOperator
-from hta.analyzers.critical_path_analysis import CPEdgeType
-from hta.trace_analysis import TraceAnalysis
 
 from .chakra_device_trace_loader import ChakraDeviceTraceLoader
 from .chakra_host_trace_loader import ChakraHostTraceLoader
+from .cpu_launch_segmenter import CpuLaunchSegment, build_cpu_launch_segments
 from .kineto_operator import KinetoOperator
 from .unique_id_assigner import UniqueIdAssigner
 
@@ -36,7 +35,14 @@ class TraceLinker:
         self.chakra_device_trace_loader = ChakraDeviceTraceLoader()
         self.id_assigner = UniqueIdAssigner()
 
-    def link(self, rank: int, chakra_host_trace: str, chakra_device_trace: str, output_file: str) -> None:
+    def link(
+        self,
+        rank: int,
+        chakra_host_trace: str,
+        chakra_device_trace: str,
+        output_file: str,
+        strip_hierarchy: bool = False,
+    ) -> None:
         """
         Links Chakra host execution traces (ET) and Chakra device ET to generate Chakra host + device ET.
 
@@ -45,9 +51,10 @@ class TraceLinker:
             chakra_host_trace (str): Path to the Chakra host execution trace file.
             chakra_device_trace (str): Path to the Kineto trace file.
             output_file (str): Path for the output nyTorch execution trace plus file.
+            strip_hierarchy (bool): If True, drop the original deeply nested host trace nodes from the output,
+                keeping only the synthetic per-thread anchor, CpuLaunchSegment, and GPU nodes. See
+                `construct_et_plus_data_from_segments` for details on why this is safe for comm_size/comm_type.
         """
-        host_ops = self.chakra_host_trace_loader.load(chakra_host_trace)
-
         (
             kineto_cpu_ops,
             kineto_tid_ops_map,
@@ -63,32 +70,33 @@ class TraceLinker:
             sorted_kineto_cpu_ops,
             sorted_kineto_cpu_op_ts,
             kineto_external_id_to_kineto_op_map,
+            kineto_tid_launch_ops_map,
         ) = self.chakra_device_trace_loader.load(chakra_device_trace)
 
         kineto_tid_cpu_ops_map = self.enforce_inter_thread_order(kineto_tid_cpu_ops_map)
 
-        sync_deps = self.load_sync_dependencies(rank, chakra_device_trace)
-        self.enforce_sync_dep(
-            kineto_external_id_to_kineto_op_map,
-            sorted_kineto_cpu_ops,
-            sorted_kineto_cpu_op_ts,
-            kineto_tid_ops_map,
-            sync_deps,
-        )
-
-        chakra_execution_trace_plus_data = self.link_traces(
-            chakra_host_trace,
-            host_ops,
-            kineto_cpu_ops,
-            sorted_kineto_cpu_ops,
-            sorted_kineto_cpu_op_ts,
-            kineto_correlation_cuda_runtime_map,
-            kineto_rf_id_to_device_op_map,
+        # We only care about the CPU operator that actually fires a GPU operation (a kernel-launch operator such
+        # as cudaLaunchKernel), and how long the CPU spent between two such firings. Segment the CPU timeline at
+        # kernel-launch boundaries instead of emitting one Chakra CPU node per Kineto CPU op. All threads are
+        # merged into a single logical timeline before segmenting (there is no genuine cross-thread concurrency
+        # to model for a single forward/backward pass), so there is exactly one CPU node between each two
+        # sequential kernel-launch operators, globally.
+        segments_by_tid = build_cpu_launch_segments(
+            kineto_tid_cpu_ops_map,
+            kineto_tid_launch_ops_map,
             kineto_gpu_ops,
             kineto_thread_debug,
-            kineto_process_start_time,
-            kineto_process_end_time,
-            kineto_external_id_to_kineto_op_map,
+        )
+
+        # Comm ops (e.g. "record_param_comms") carry the real tensor list (and therefore comm_size/comm_type)
+        # for a collective or send/recv, but that data lives on the Chakra host trace node, not on the GPU
+        # kernel's own Kineto event. Kineto correlates the two via a shared "External id": every op in the
+        # nested CPU call stack that launched a GPU kernel -- including the comm op -- shares that GPU kernel's
+        # external_id. Build external_id -> comm op so gpu_op_to_node can look up the matching host trace node.
+        external_id_to_comm_kineto_op = self.build_external_id_to_comm_kineto_op_map(kineto_cpu_ops)
+
+        chakra_execution_trace_plus_data = self.construct_et_plus_data_from_segments(
+            chakra_host_trace, segments_by_tid, external_id_to_comm_kineto_op, strip_hierarchy
         )
 
         for node in chakra_execution_trace_plus_data["nodes"]:
@@ -104,6 +112,302 @@ class TraceLinker:
                     )
 
         self.dump_chakra_execution_trace_plus(chakra_execution_trace_plus_data, output_file)
+
+    def build_external_id_to_comm_kineto_op_map(
+        self, kineto_cpu_ops: List[KinetoOperator]
+    ) -> Dict[int, KinetoOperator]:
+        """
+        Map each communication-launching external_id to its "record_param_comms" Kineto CPU operator.
+
+        "record_param_comms" is the operator PyTorch's profiler inserts around every collective/send/recv call,
+        and it is the one that carries the full tensor list (and therefore the real comm_size) in the Chakra
+        host execution trace. Other CPU ops sharing the same external_id (e.g. the dispatcher-level
+        "c10d::allreduce_") are kept only as a fallback in case "record_param_comms" was not captured.
+
+        Args:
+            kineto_cpu_ops (List[KinetoOperator]): All Kineto CPU/user-annotation operators for this rank.
+
+        Returns:
+            Dict[int, KinetoOperator]: Mapping from external_id to the best-matching comm Kineto CPU operator.
+        """
+        external_id_to_comm_kineto_op: Dict[int, KinetoOperator] = {}
+        for op in kineto_cpu_ops:
+            if op.rf_id is None:
+                continue
+            if op.name == "record_param_comms" or op.external_id not in external_id_to_comm_kineto_op:
+                external_id_to_comm_kineto_op[op.external_id] = op
+        return external_id_to_comm_kineto_op
+
+    def build_rf_id_to_host_node_map(self, nodes: List[Dict]) -> Dict[int, Dict]:
+        """
+        Map each Chakra host trace node's "rf_id" attribute to the node itself.
+
+        "rf_id" (record function id) is the same identifier PyTorch's profiler stamps onto the corresponding
+        Kineto CPU operator, so this map lets a Kineto operator be resolved back to its original, untouched host
+        trace node (and, notably, that node's real tensor "inputs"/"outputs").
+
+        Args:
+            nodes (List[Dict]): The original host execution trace nodes.
+
+        Returns:
+            Dict[int, Dict]: Mapping from rf_id to host trace node.
+        """
+        rf_id_to_host_node = {}
+        for node in nodes:
+            for attr in node.get("attrs", []):
+                if attr.get("name") == "rf_id":
+                    rf_id_to_host_node[attr.get("value")] = node
+                    break
+        return rf_id_to_host_node
+
+    def construct_et_plus_data_from_segments(
+        self,
+        chakra_host_trace: str,
+        segments_by_tid: Dict[int, List[CpuLaunchSegment]],
+        external_id_to_comm_kineto_op: Dict[int, KinetoOperator],
+        strip_hierarchy: bool = False,
+    ) -> Dict:
+        """
+        Construct the enhanced Chakra Host Execution Trace (ET+) data structure from CPU launch segments.
+
+        Unlike the original ET+ construction, which enriches every node of the fully nested PyTorch host
+        execution trace with Kineto timing data, this method keeps the original host trace nodes untouched (so
+        nodes such as the process/thread annotations and communication-group metadata nodes, e.g.
+        "## process_group:init ##", are preserved as-is, unless `strip_hierarchy` is set) but does **not** give
+        the original deeply nested aten call-stack nodes any timing data. Instead, across the merged CPU
+        timeline (all original threads combined, see `cpu_launch_segmenter.build_cpu_launch_segments`), it
+        appends one new synthetic CPU node per `CpuLaunchSegment` -- i.e. one CPU node between each two
+        sequential kernel-launch operators -- carrying the segment's name and duration, chained in execution
+        order. Each GPU operator is attached as a dependent of the segment whose bounding kernel-launch operator
+        fired it.
+
+        Args:
+            chakra_host_trace (str): Path to the Chakra host execution trace file.
+            segments_by_tid (Dict[int, List[CpuLaunchSegment]]): CPU launch segments grouped by thread ID, as
+                produced by `build_cpu_launch_segments`.
+            external_id_to_comm_kineto_op (Dict[int, KinetoOperator]): Mapping from external_id to the
+                "record_param_comms" (or best-effort fallback) Kineto CPU operator, as produced by
+                `build_external_id_to_comm_kineto_op_map`.
+            strip_hierarchy (bool): If True, drop the original deeply nested host trace nodes from the output
+                entirely, keeping only the new synthetic per-thread anchor, `CpuLaunchSegment`, and GPU nodes.
+                This is safe with respect to comm_size/comm_type: `gpu_op_to_node` already copies the real
+                tensor list from the matching "record_param_comms" host node onto the GPU node itself before
+                this method returns, so that data is preserved even once the original nodes are dropped. Note
+                that this also drops "process_group:init" metadata nodes; only enable this if your downstream
+                consumer does not depend on them.
+
+        Returns:
+            Dict: The constructed ET+ data.
+        """
+        logging.debug("Constructing ET+ data from CPU launch segments.")
+        with open(chakra_host_trace, "r") as file:
+            pytorch_et_data = json.load(file)
+
+        existing_ids = [node["id"] for node in pytorch_et_data["nodes"]]
+        # Seed the ID assigner above every existing host trace node ID so newly synthesized nodes never collide
+        # with the untouched original nodes.
+        self.id_assigner.next_id = max(existing_ids) + 1
+
+        process_anchor_id = self.find_process_anchor_id(pytorch_et_data["nodes"])
+        rf_id_to_host_node = self.build_rf_id_to_host_node_map(pytorch_et_data["nodes"])
+
+        new_nodes = []
+        for tid, segments in segments_by_tid.items():
+            if not segments:
+                continue
+
+            # Kineto thread IDs (OS thread IDs) live in a different ID namespace than the host execution trace's
+            # own "tid" attribute (a small per-process PyTorch thread index), so an existing host trace node
+            # cannot be reused as the anchor for a given Kineto tid's segment chain. Instead, create a new
+            # thread-annotation node per Kineto tid: its name matches the existing thread-annotation nodes, so
+            # `PyTorchConverter.is_root_node` recognizes it as an independent traversal root, exactly like the
+            # real per-thread root nodes already in the host trace.
+            anchor_node = self.new_thread_anchor_node(tid, process_anchor_id)
+            new_nodes.append(anchor_node)
+            prev_node_id = anchor_node["id"]
+
+            for segment in segments:
+                segment_node = self.segment_to_node(segment, prev_node_id)
+                new_nodes.append(segment_node)
+                prev_node_id = segment_node["id"]
+
+                for gpu_op in segment.gpu_ops:
+                    new_nodes.append(
+                        self.gpu_op_to_node(gpu_op, segment_node, external_id_to_comm_kineto_op, rf_id_to_host_node)
+                    )
+
+        if strip_hierarchy:
+            # Drop the original deeply nested host trace nodes entirely, keeping only the synthetic anchor,
+            # segment, and GPU nodes. This is safe because gpu_op_to_node already copied any required
+            # comm_size/comm_type inputs onto the GPU nodes above, before the original nodes are discarded here.
+            pytorch_et_data["nodes"] = new_nodes
+        else:
+            pytorch_et_data["nodes"] += new_nodes
+
+        logging.debug(
+            f"Constructed ET+ data with {len(new_nodes)} new nodes from "
+            f"{sum(len(segments) for segments in segments_by_tid.values())} CPU launch segments."
+        )
+        return pytorch_et_data
+
+    def find_process_anchor_id(self, nodes: List[Dict]) -> int:
+        """
+        Find the host trace node ID of the (single) process-annotation node.
+
+        New synthetic per-Kineto-tid thread-annotation nodes are parented under this node, mirroring how the
+        real thread-annotation nodes are parented in the original host execution trace.
+
+        Args:
+            nodes (List[Dict]): The original host execution trace nodes.
+
+        Returns:
+            int: The host trace node ID of the process-annotation node. Falls back to the smallest existing node
+                ID if no process-annotation node is found (should not normally happen).
+        """
+        for node in nodes:
+            if node.get("name") == EXECUTION_TRACE_PROCESS_ANNOTATION:
+                return node["id"]
+        logging.warning(
+            f"No '{EXECUTION_TRACE_PROCESS_ANNOTATION}' node found in the host execution trace. Falling back to "
+            "the smallest existing node ID as the anchor for new thread-annotation nodes."
+        )
+        return min(node["id"] for node in nodes)
+
+    def new_thread_anchor_node(self, tid: int, parent_id: int) -> Dict:
+        """
+        Create a new thread-annotation node anchoring a chain of CPU launch segments.
+
+        Its name matches the real thread-annotation nodes already present in the host execution trace
+        (`EXECUTION_TRACE_THREAD_ANNOTATION`), so `PyTorchConverter.is_root_node` recognizes it as an independent
+        traversal root and processes these CPU launch segments as their own ordered chain, exactly as the real
+        per-thread root nodes are already handled for the original, untouched host-trace nodes. Since all
+        threads are merged into a single logical timeline before segmenting, there is only ever one such anchor
+        node (`tid` is `cpu_launch_segmenter.MERGED_TID`), rather than one per original Kineto thread ID.
+
+        Args:
+            tid (int): Identifier for this anchor's segment chain (`cpu_launch_segmenter.MERGED_TID`).
+            parent_id (int): The node ID of the host trace's process-annotation node.
+
+        Returns:
+            Dict: A node dict compatible with the Chakra host execution trace JSON schema.
+        """
+        node_id = self.id_assigner.generate_new_id()
+        return {
+            "id": node_id,
+            "name": EXECUTION_TRACE_THREAD_ANNOTATION,
+            "ctrl_deps": parent_id,
+            "inputs": {"values": [], "shapes": [], "types": [], "strides": []},
+            "outputs": {"values": [], "shapes": [], "types": [], "strides": []},
+            "attrs": self._new_node_attrs(tid),
+        }
+
+    @staticmethod
+    def _new_node_attrs(tid: int) -> List[Dict]:
+        """Build the minimal "attrs" list required by the Chakra converter for a synthetic node."""
+        return [
+            {"name": "rf_id", "type": "uint64", "value": 0},
+            {"name": "fw_parent", "type": "uint64", "value": 0},
+            {"name": "seq_id", "type": "int64", "value": -1},
+            {"name": "scope", "type": "uint64", "value": 0},
+            {"name": "tid", "type": "uint64", "value": tid},
+            {"name": "fw_tid", "type": "uint64", "value": 0},
+            {"name": "op_schema", "type": "string", "value": ""},
+        ]
+
+    def segment_to_node(self, segment: CpuLaunchSegment, ctrl_dep: int) -> Dict:
+        """
+        Convert a `CpuLaunchSegment` into a Chakra host trace CPU node dict.
+
+        Args:
+            segment (CpuLaunchSegment): The CPU launch segment to convert.
+            ctrl_dep (int): The node ID of the preceding node in execution order on this thread (either the
+                previous segment, or the thread's anchor node for the first segment).
+
+        Returns:
+            Dict: A node dict compatible with the Chakra host execution trace JSON schema.
+        """
+        node_id = self.id_assigner.generate_new_id()
+        return {
+            "id": node_id,
+            "name": segment.name,
+            "ctrl_deps": ctrl_dep,
+            "inputs": {"values": [], "shapes": [], "types": [], "strides": []},
+            "outputs": {"values": [], "shapes": [], "types": [], "strides": []},
+            "attrs": self._new_node_attrs(segment.tid),
+            "ts": segment.start_ts,
+            "inclusive_dur": segment.duration,
+            "exclusive_dur": segment.duration,
+        }
+
+    def gpu_op_to_node(
+        self,
+        gpu_op: KinetoOperator,
+        segment_node: Dict,
+        external_id_to_comm_kineto_op: Dict[int, KinetoOperator],
+        rf_id_to_host_node: Dict[int, Dict],
+    ) -> Dict:
+        """
+        Convert a Kineto GPU operator into a Chakra host trace GPU node dict, dependent on `segment_node`.
+
+        Args:
+            gpu_op (KinetoOperator): The GPU-side Kineto operator (kernel/gpu_memcpy).
+            segment_node (Dict): The CPU launch segment node this GPU operator depends on, i.e. the node
+                representing the kernel-launch operator that fired it.
+            external_id_to_comm_kineto_op (Dict[int, KinetoOperator]): Mapping from external_id to the comm
+                Kineto CPU operator that launched it, as produced by `build_external_id_to_comm_kineto_op_map`.
+            rf_id_to_host_node (Dict[int, Dict]): Mapping from rf_id to host trace node, as produced by
+                `build_rf_id_to_host_node_map`.
+
+        Returns:
+            Dict: A node dict compatible with the Chakra host execution trace JSON schema.
+        """
+        node_id = self.id_assigner.generate_new_id()
+        gpu_node = copy.deepcopy(segment_node)
+        gpu_node.update(
+            {
+                "id": node_id,
+                "ctrl_deps": segment_node["id"],
+                "name": gpu_op.name,
+                "cat": gpu_op.category,
+                "ph": gpu_op.phase,
+                "ts": gpu_op.timestamp,
+                "inclusive_dur": gpu_op.inclusive_dur,
+                "exclusive_dur": gpu_op.exclusive_dur,
+                "stream": gpu_op.stream,
+                **({"pg_name": gpu_op.pg_name} if gpu_op.is_inter_gpu_comms_op() and gpu_op.pg_name is not None else {}),
+                **(
+                    {"dst_rank": gpu_op.dst_rank}
+                    if "ncclDevKernel_SendRecv" in gpu_op.name and getattr(gpu_op, "dst_rank", None) is not None
+                    else {}
+                ),
+                **(
+                    {"src_rank": gpu_op.src_rank}
+                    if "ncclDevKernel_SendRecv" in gpu_op.name and getattr(gpu_op, "src_rank", None) is not None
+                    else {}
+                ),
+            }
+        )
+
+        if gpu_op.is_inter_gpu_comms_op():
+            comm_kineto_op = external_id_to_comm_kineto_op.get(gpu_op.external_id)
+            comm_host_node = (
+                rf_id_to_host_node.get(comm_kineto_op.rf_id)
+                if comm_kineto_op is not None and comm_kineto_op.rf_id is not None
+                else None
+            )
+            if comm_host_node is not None:
+                # Restore the real tensor list from the comm op's host trace node, so the Chakra converter can
+                # derive comm_size/comm_type for this COMM_COLL_NODE/COMM_SEND_NODE/COMM_RECV_NODE instead of
+                # falling back to this synthetic node's always-empty inputs.
+                gpu_node["inputs"] = comm_host_node["inputs"]
+                gpu_node["outputs"] = comm_host_node["outputs"]
+            else:
+                logging.warning(
+                    f"No comm host trace node found for GPU op '{gpu_op.name}' (external_id="
+                    f"{gpu_op.external_id}). comm_size/comm_type will be missing for this node."
+                )
+
+        return gpu_node
 
     def load_sync_dependencies(
         self, rank: int, kineto_file: str, annotation: str = "ProfilerStep", instance_id: int = 0
@@ -126,6 +430,11 @@ class TraceLinker:
             Dict[int, List[int]]: A dictionary mapping end event's external ID to a list of start event's external IDs
                 that have synchronization dependencies.
         """
+        # Imported lazily so that importing this module (and the rest of the trace-linking pipeline) does not
+        # require Holistic Trace Analysis (HTA) to be installed unless this optional feature is actually used.
+        from hta.analyzers.critical_path_analysis import CPEdgeType
+        from hta.trace_analysis import TraceAnalysis
+
         sync_dependencies = {}
         absolute_kineto_file = os.path.abspath(kineto_file)
         trace_dir = os.path.dirname(absolute_kineto_file)
