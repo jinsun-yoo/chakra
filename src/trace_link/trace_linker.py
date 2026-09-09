@@ -42,6 +42,7 @@ class TraceLinker:
         chakra_device_trace: str,
         output_file: str,
         strip_hierarchy: bool = False,
+        sync_dependencies: bool = False,
     ) -> None:
         """
         Links Chakra host execution traces (ET) and Chakra device ET to generate Chakra host + device ET.
@@ -54,6 +55,12 @@ class TraceLinker:
             strip_hierarchy (bool): If True, drop the original deeply nested host trace nodes from the output,
                 keeping only the synthetic per-thread anchor, CpuLaunchSegment, and GPU nodes. See
                 `construct_et_plus_data_from_segments` for details on why this is safe for comm_size/comm_type.
+            sync_dependencies (bool): If True, encode cross-stream synchronization dependencies (e.g. a
+                collective on one CUDA stream waiting on a compute kernel on another stream via
+                cudaStreamWaitEvent) as extra `data_deps` edges between GPU nodes. Requires the device trace to
+                have been captured with PyTorch's `enable_cuda_sync_events` experimental profiler flag; see
+                `load_sync_dependencies_from_cuda_events`. If the device trace lacks "cuda_sync" events, this is
+                a no-op (with a warning logged).
         """
         (
             kineto_cpu_ops,
@@ -72,6 +79,15 @@ class TraceLinker:
             kineto_external_id_to_kineto_op_map,
             kineto_tid_launch_ops_map,
         ) = self.chakra_device_trace_loader.load(chakra_device_trace)
+
+        if sync_dependencies:
+            num_deps = self.load_sync_dependencies_from_cuda_events(chakra_device_trace, kineto_gpu_ops)
+            if not num_deps:
+                logging.warning(
+                    f"--sync-dependencies was requested, but no 'cuda_sync' events were found in "
+                    f"{chakra_device_trace}. The device trace must be captured with PyTorch's "
+                    "enable_cuda_sync_events experimental profiler flag for this feature to have any effect."
+                )
 
         kineto_tid_cpu_ops_map = self.enforce_inter_thread_order(kineto_tid_cpu_ops_map)
 
@@ -211,6 +227,16 @@ class TraceLinker:
         process_anchor_id = self.find_process_anchor_id(pytorch_et_data["nodes"])
         rf_id_to_host_node = self.build_rf_id_to_host_node_map(pytorch_et_data["nodes"])
 
+        # Maps a GPU KinetoOperator to the new Chakra node ID it was emitted as, so that any GPU op referencing
+        # it via `sync_dep` (see `load_sync_dependencies_from_cuda_events`) can resolve it to a concrete node
+        # ID. Populated for every GPU op in a first pass below; `sync_dep` edges are only resolved into node IDs
+        # in a second pass afterwards, since a cross-stream wait's producer kernel is not guaranteed to be
+        # emitted before its consumer in this per-thread-launch-order timeline (e.g. under CUDA graph capture,
+        # where the graph's kernels may be replayed out of the order they were originally captured/launched in).
+        kineto_op_to_new_node_id: Dict[KinetoOperator, int] = {}
+        # (gpu_op, gpu_node) pairs with a pending sync_dep, resolved into node["sync_dep"] in the second pass.
+        pending_sync_deps: List[Tuple[KinetoOperator, Dict]] = []
+
         new_nodes = []
         for tid, segments in segments_by_tid.items():
             if not segments:
@@ -232,9 +258,30 @@ class TraceLinker:
                 prev_node_id = segment_node["id"]
 
                 for gpu_op in segment.gpu_ops:
-                    new_nodes.append(
-                        self.gpu_op_to_node(gpu_op, segment_node, external_id_to_comm_kineto_op, rf_id_to_host_node)
+                    gpu_node = self.gpu_op_to_node(
+                        gpu_op, segment_node, external_id_to_comm_kineto_op, rf_id_to_host_node
                     )
+                    new_nodes.append(gpu_node)
+
+                    if gpu_op.sync_dep:
+                        pending_sync_deps.append((gpu_op, gpu_node))
+
+                    kineto_op_to_new_node_id[gpu_op] = gpu_node["id"]
+
+        for gpu_op, gpu_node in pending_sync_deps:
+            sync_dep_ids = []
+            for producer_op in gpu_op.sync_dep:
+                producer_node_id = kineto_op_to_new_node_id.get(producer_op)
+                if producer_node_id is not None:
+                    sync_dep_ids.append(producer_node_id)
+                else:
+                    logging.warning(
+                        f"Sync dependency producer GPU op '{producer_op.name}' (external_id="
+                        f"{producer_op.external_id}) was never emitted as a Chakra node; skipping this "
+                        f"sync_dep edge for consumer '{gpu_op.name}' (external_id={gpu_op.external_id})."
+                    )
+            if sync_dep_ids:
+                gpu_node["sync_dep"] = sync_dep_ids
 
         if strip_hierarchy:
             # Drop the original deeply nested host trace nodes entirely, keeping only the synthetic anchor,
@@ -408,6 +455,219 @@ class TraceLinker:
                 )
 
         return gpu_node
+
+    def load_sync_dependencies_from_cuda_events(
+        self, chakra_device_trace: str, kineto_gpu_ops: List[KinetoOperator]
+    ) -> int:
+        """
+        Populate cross-stream synchronization dependencies directly from Kineto's "cuda_sync"/"cuda_event"
+        activity categories.
+
+        These categories are only emitted when the trace was captured with PyTorch's
+        `enable_cuda_sync_events` experimental profiler flag (i.e.
+        `torch.profiler.profile(experimental_config=torch._C._profiler._ExperimentalConfig(
+        enable_cuda_sync_events=True))`). When enabled, each "Stream Wait Event" ("cuda_sync") entry directly
+        records the consuming stream (`stream`), `wait_on_stream` (the producer stream), and
+        `wait_on_cuda_event_record_corr_id` (the correlation ID of the CUDA runtime call, e.g. cudaEventRecord,
+        that recorded the CUDA event being waited on); each "cuda_event" entry records the stream a given CUDA
+        event was recorded on. Together these let us deterministically identify, for every stream-to-stream
+        wait, both endpoints of the dependency as actual GPU kernels already present in `kineto_gpu_ops`:
+
+        * the producer: the last GPU op issued on the producer stream at or before the moment its completion was
+          captured by the event record.
+        * the consumer: the GPU op launched by the first kernel-launch CUDA runtime/driver call (e.g.
+          cudaLaunchKernel, cuLaunchKernelEx, cudaMemcpyAsync, ...) issued on the same CPU thread, strictly after
+          the `cudaStreamWaitEvent` call that produced this "Stream Wait Event" entry, whose launched GPU op lands
+          on this wait's own consumer stream. This is a CPU-program-order fact, not a GPU-timestamp guess:
+          PyTorch always issues `cudaStreamWaitEvent(consumer_stream, event)` from the same host thread that will
+          go on to launch the kernel it is meant to gate. We don't just take the very next launch call
+          unconditionally, though: when several stream waits are issued back-to-back on one host thread (e.g. one
+          thread gating streams A, B, C in a row), unrelated launches for other streams can legitimately appear
+          first, so we scan forward for the first launch matching this wait's own consumer stream instead. This
+          replaces an earlier,
+          less reliable approach that bisected the consumer stream's GPU-op timestamps against the "Stream Wait
+          Event" entry's own `ts` (or `max(ts, record_ts)`): that entry's `ts` marks when the wait was merely
+          *enqueued*, not when it actually released, and other GPU ops on the same stream are frequently
+          interleaved in real time between those two moments (observed in ~80% of wait events on one workload),
+          which could make the bisection land on an op that was not actually gated by this wait at all.
+
+        This is far more direct than routing through Holistic Trace Analysis's critical path analysis (see
+        `load_sync_dependencies`), which requires this same "cuda_sync" data anyway and is a much heavier,
+        version-fragile dependency (its `critical_path_analysis` was found to crash on newer pandas versions in
+        practice). For each identified dependency, the producer `KinetoOperator` is appended to the consumer
+        `KinetoOperator`'s `sync_dep` list, so that `gpu_op_to_node` can later resolve it to a `sync_dep` edge
+        (a `data_deps` entry, once converted) on the consumer's Chakra node, pointing at the producer's node ID.
+
+        Args:
+            chakra_device_trace (str): Path to the Kineto trace file.
+            kineto_gpu_ops (List[KinetoOperator]): GPU-side Kineto operators already parsed from the same trace.
+                Mutated in place: matched consumer ops get their `sync_dep` list populated with producer ops.
+
+        Returns:
+            int: The number of cross-stream synchronization dependencies found and recorded.
+        """
+        with open(chakra_device_trace, "r") as f:
+            trace_events = json.load(f)["traceEvents"]
+
+        # correlation ID of the CUDA runtime call that recorded a given CUDA event -> (stream, timestamp)
+        event_record_by_corr: Dict[int, Tuple[Optional[int], float]] = {}
+        stream_wait_events: List[Dict] = []
+        # correlation ID of the "cudaStreamWaitEvent" CPU call -> that raw CPU event dict.
+        cpu_wait_event_by_corr: Dict[int, Dict] = {}
+        # (tid) -> list of raw CPU events that either launch a GPU op or are a "cudaStreamWaitEvent" call,
+        # sorted by ts, so that "the first kernel-launch call strictly after a given cudaStreamWaitEvent call
+        # on the same thread" can be found by a simple forward scan from that call's position in the list.
+        launch_and_wait_events_by_tid: Dict[int, List[Dict]] = {}
+        launch_op_names = {
+            "cuLaunchKernel",
+            "cuLaunchKernelEx",
+            "cudaLaunchKernel",
+            "cudaLaunchKernelExC",
+            "cudaLaunchCooperativeKernel",
+            "cudaMemcpy",
+            "cudaMemcpyAsync",
+            "cudaMemcpyFromSymbol",
+            "cudaMemcpyToSymbol",
+            "cudaMemsetAsync",
+            "hipLaunchKernel",
+            "hipExtLaunchKernel",
+            "hipExtModuleLaunchKernel",
+            "hipModuleLaunchKernel",
+            "hipMemcpyWithStream",
+            "hipMemcpyAsync",
+        }
+        for event in trace_events:
+            args = event.get("args", {})
+            cat = event.get("cat")
+            if cat == "cuda_event":
+                correlation = args.get("correlation")
+                if correlation is not None:
+                    event_record_by_corr[correlation] = (args.get("stream"), event.get("ts"))
+            elif cat == "cuda_sync" and args.get("cuda_sync_kind") == "Stream Wait Event":
+                stream_wait_events.append(event)
+            elif cat in ("cuda_runtime", "cuda_driver") and event.get("tid") is not None:
+                if event.get("name") == "cudaStreamWaitEvent":
+                    correlation = args.get("correlation")
+                    if correlation is not None:
+                        cpu_wait_event_by_corr[correlation] = event
+                    launch_and_wait_events_by_tid.setdefault(event["tid"], []).append(event)
+                elif event.get("name") in launch_op_names:
+                    launch_and_wait_events_by_tid.setdefault(event["tid"], []).append(event)
+        for tid_events in launch_and_wait_events_by_tid.values():
+            tid_events.sort(key=lambda e: e.get("ts", 0))
+
+        # correlation ID of the CUDA runtime/driver launch call -> the GPU op it launched.
+        gpu_op_by_corr: Dict[int, KinetoOperator] = {}
+        for op in kineto_gpu_ops:
+            if op.correlation is not None and op.correlation >= 0:
+                gpu_op_by_corr[op.correlation] = op
+
+        # stream -> GPU ops issued on that stream, sorted by timestamp, used to find "the last GPU op issued
+        # on this stream at or before a given timestamp" (producer lookup) via binary search.
+        gpu_ops_by_stream: Dict[int, List[KinetoOperator]] = {}
+        for op in kineto_gpu_ops:
+            if op.stream is not None:
+                gpu_ops_by_stream.setdefault(op.stream, []).append(op)
+        for ops in gpu_ops_by_stream.values():
+            ops.sort(key=lambda op: op.timestamp)
+        gpu_op_ts_by_stream = {stream: [op.timestamp for op in ops] for stream, ops in gpu_ops_by_stream.items()}
+
+        num_deps = 0
+        for wait_event in stream_wait_events:
+            args = wait_event.get("args", {})
+            wait_external_id = args.get("External id")
+            consumer_stream = args.get("stream")
+            wait_corr_id = args.get("correlation")
+            record_corr_id = args.get("wait_on_cuda_event_record_corr_id")
+            if wait_external_id is None or record_corr_id is None or consumer_stream is None or wait_corr_id is None:
+                continue
+
+            record = event_record_by_corr.get(record_corr_id)
+            if record is None:
+                logging.warning(
+                    f"Stream Wait Event (external_id={wait_external_id}) references cuda event record "
+                    f"correlation {record_corr_id}, but no matching 'cuda_event' entry was found."
+                )
+                continue
+            producer_stream, record_ts = record
+
+            producer_ops = gpu_ops_by_stream.get(producer_stream)
+            producer_op_ts = gpu_op_ts_by_stream.get(producer_stream)
+            if not producer_ops:
+                continue
+            producer_index = bisect.bisect_right(producer_op_ts, record_ts) - 1
+            if producer_index < 0:
+                continue
+            producer_op = producer_ops[producer_index]
+
+            # Find the CPU-side cudaStreamWaitEvent call for this wait (same correlation ID), then walk
+            # forward in that thread's CPU-program-order event list for the first kernel-launch call whose
+            # GPU op lands on this wait's own consumer stream: that GPU op is the consumer, i.e. the kernel
+            # actually gated by this wait. We cannot simply take the very next launch call unconditionally --
+            # when several stream waits are issued back-to-back on the same host thread (e.g. one thread
+            # gating streams A, B, C in a row), the launches that satisfy each wait are not necessarily
+            # interleaved 1:1 with the waits: unrelated kernel launches for other streams (already-waited-on
+            # or not) can appear first. Scanning for the matching stream (rather than stopping at the first
+            # launch of any kind) reliably finds the correct GPU op in that case.
+            cpu_wait_op = cpu_wait_event_by_corr.get(wait_corr_id)
+            if cpu_wait_op is None:
+                continue
+            tid_events = launch_and_wait_events_by_tid.get(cpu_wait_op["tid"])
+            if not tid_events:
+                continue
+            wait_index = next((i for i, e in enumerate(tid_events) if e is cpu_wait_op), None)
+            if wait_index is None:
+                continue
+            consumer_op = None
+            for candidate in tid_events[wait_index + 1 :]:
+                if candidate.get("name") == "cudaStreamWaitEvent":
+                    continue
+                launch_corr = candidate.get("args", {}).get("correlation")
+                candidate_op = gpu_op_by_corr.get(launch_corr) if launch_corr is not None else None
+                if candidate_op is not None and candidate_op.stream == consumer_stream:
+                    consumer_op = candidate_op
+                    break
+            if consumer_op is None:
+                logging.warning(
+                    f"Stream Wait Event (external_id={wait_external_id}) expected consumer stream "
+                    f"{consumer_stream}, but no later kernel-launch call on the same host thread launched a GPU "
+                    "op on that stream; skipping."
+                )
+                continue
+
+            if consumer_op is producer_op or producer_op in consumer_op.sync_dep:
+                continue
+
+            # Sanity-check causality: a genuine dependency requires the producer to have finished (its own GPU
+            # execution window ends) at or before the consumer starts. Under CUDA graph capture/replay, the
+            # "cuda_sync"/"cuda_event" timestamps used above to identify *which* kernel is on either end of a
+            # wait do not always line up with that kernel's actual per-replay execution window (the same op may
+            # be replayed multiple times, and event/wait bookkeeping timestamps can reflect a different replay
+            # instance than the GPU kernel timestamps do). When that happens, bisecting on those timestamps can
+            # land on the wrong instance of a repeated kernel, producing a "dependency" that is backwards in time
+            # (producer finishes after consumer already started) -- which is physically impossible for a real
+            # dependency and must not be encoded. Drop those as unresolvable/spurious rather than emit a
+            # contradictory edge.
+            producer_end = producer_op.timestamp + producer_op.inclusive_dur
+            if producer_end > consumer_op.timestamp:
+                logging.warning(
+                    f"Dropping implausible sync dep (from cuda_sync events): producer GPU op '{producer_op.name}' "
+                    f"(stream {producer_stream}, external_id {producer_op.external_id}, ends at {producer_end}) "
+                    f"would finish after consumer GPU op '{consumer_op.name}' (stream {consumer_stream}, "
+                    f"external_id {consumer_op.external_id}, starts at {consumer_op.timestamp}) already started; "
+                    "likely a CUDA graph replay timestamp mismatch."
+                )
+                continue
+
+            consumer_op.sync_dep.append(producer_op)
+            num_deps += 1
+            logging.info(
+                f"Sync dep (from cuda_sync events): producer GPU op '{producer_op.name}' (stream "
+                f"{producer_stream}, external_id {producer_op.external_id}) -> consumer GPU op "
+                f"'{consumer_op.name}' (stream {consumer_stream}, external_id {consumer_op.external_id})"
+            )
+
+        return num_deps
 
     def load_sync_dependencies(
         self, rank: int, kineto_file: str, annotation: str = "ProfilerStep", instance_id: int = 0
