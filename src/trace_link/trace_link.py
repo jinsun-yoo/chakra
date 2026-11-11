@@ -64,6 +64,27 @@ def main() -> None:
         ),
     )
 
+    sync_consumer_group = parser.add_mutually_exclusive_group()
+    sync_consumer_group.add_argument(
+        "--sync-consumer-any-thread",
+        dest="sync_consumer_any_thread",
+        action="store_true",
+        help=(
+            "With --sync-dependencies, take each wait's consumer as the first launch onto the consumer stream "
+            "from any host thread (the default)."
+        ),
+    )
+    sync_consumer_group.add_argument(
+        "--sync-consumer-same-thread",
+        dest="sync_consumer_any_thread",
+        action="store_false",
+        help=(
+            "With --sync-dependencies, restrict the consumer search to the host thread that issued "
+            "cudaStreamWaitEvent."
+        ),
+    )
+    parser.set_defaults(sync_consumer_any_thread=True)
+
     args = parser.parse_args()
 
     logging.basicConfig(level=args.log_level.upper())
@@ -76,6 +97,7 @@ def main() -> None:
         args.output_file,
         strip_hierarchy=args.strip_hierarchy,
         sync_dependencies=args.sync_dependencies,
+        sync_consumer_any_thread=args.sync_consumer_any_thread,
     )
 
     logging.info(f"Linking process successful. Output file is available at {args.output_file}.")

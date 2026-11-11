@@ -1,6 +1,7 @@
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, mock_open, patch
 
 import pytest
+from chakra.src.trace_link import trace_link
 from chakra.src.trace_link.kineto_operator import KinetoOperator
 from chakra.src.trace_link.trace_linker import TraceLinker
 from chakra.src.trace_link.unique_id_assigner import UniqueIdAssigner
@@ -19,6 +20,82 @@ def trace_linker():
 
 def test_initialization(trace_linker):
     assert isinstance(trace_linker.id_assigner, UniqueIdAssigner)
+
+
+@pytest.mark.parametrize(
+    "option, expected",
+    [([], True), (["--sync-consumer-any-thread"], True), (["--sync-consumer-same-thread"], False)],
+)
+def test_sync_consumer_thread_cli(monkeypatch, option, expected):
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "chakra_trace_link",
+            "--rank",
+            "0",
+            "--chakra-host-trace",
+            "host.json",
+            "--chakra-device-trace",
+            "device.json",
+            "--output-file",
+            "output.json",
+            "--sync-dependencies",
+            *option,
+        ],
+    )
+    with patch.object(trace_link, "TraceLinker") as linker:
+        trace_link.main()
+    assert linker.return_value.link.call_args.kwargs["sync_consumer_any_thread"] is expected
+
+
+@pytest.mark.parametrize("kwargs, expected", [({}, True), ({"sync_consumer_any_thread": False}, False)])
+def test_link_passes_sync_consumer_thread_setting(monkeypatch, trace_linker, kwargs, expected):
+    trace_linker.chakra_device_trace_loader.load = MagicMock(
+        return_value=([], {}, {}, {}, [], {}, {}, 0, 0, {}, {}, [], [], {}, {})
+    )
+    trace_linker.load_sync_dependencies_from_cuda_events = MagicMock(return_value=1)
+    trace_linker.enforce_inter_thread_order = MagicMock(return_value={})
+    trace_linker.build_external_id_to_comm_kineto_op_map = MagicMock(return_value={})
+    trace_linker.construct_et_plus_data_from_segments = MagicMock(return_value={"nodes": []})
+    trace_linker.dump_chakra_execution_trace_plus = MagicMock()
+    monkeypatch.setattr("chakra.src.trace_link.trace_linker.build_cpu_launch_segments", MagicMock(return_value={}))
+
+    trace_linker.link(0, "host.json", "device.json", "output.json", sync_dependencies=True, **kwargs)
+
+    trace_linker.load_sync_dependencies_from_cuda_events.assert_called_once_with("device.json", [], any_thread=expected)
+
+
+@pytest.mark.parametrize("any_thread, consumer_index", [(None, 1), (True, 1), (False, 2)])
+def test_sync_consumer_thread_selection(trace_linker, any_thread, consumer_index):
+    events = [
+        {"cat": "cuda_event", "ts": 6, "args": {"correlation": 100, "stream": 7}},
+        {
+            "cat": "cuda_sync",
+            "args": {
+                "cuda_sync_kind": "Stream Wait Event",
+                "External id": 1,
+                "stream": 9,
+                "correlation": 101,
+                "wait_on_cuda_event_record_corr_id": 100,
+            },
+        },
+        {"cat": "cuda_runtime", "name": "cudaStreamWaitEvent", "tid": 1, "ts": 8, "args": {"correlation": 101}},
+        {"cat": "cuda_runtime", "name": "cudaLaunchKernel", "tid": 2, "ts": 10, "args": {"correlation": 201}},
+        {"cat": "cuda_runtime", "name": "cudaLaunchKernel", "tid": 1, "ts": 12, "args": {"correlation": 202}},
+    ]
+    gpu_ops = [
+        KinetoOperator({"name": "producer", "ts": 1, "dur": 4, "args": {"stream": 7, "correlation": 200}}),
+        KinetoOperator({"name": "other thread", "ts": 20, "dur": 1, "args": {"stream": 9, "correlation": 201}}),
+        KinetoOperator({"name": "waiting thread", "ts": 30, "dur": 1, "args": {"stream": 9, "correlation": 202}}),
+    ]
+    kwargs = {} if any_thread is None else {"any_thread": any_thread}
+    with patch("builtins.open", mock_open()), patch("chakra.src.trace_link.trace_linker.json.load") as load:
+        load.return_value = {"traceEvents": events}
+        count = trace_linker.load_sync_dependencies_from_cuda_events("device.json", gpu_ops, **kwargs)
+
+    assert count == 1
+    assert gpu_ops[consumer_index].sync_dep == [gpu_ops[0]]
+    assert gpu_ops[3 - consumer_index].sync_dep == []
 
 
 @patch("chakra.src.trace_link.trace_linker.TraceLinker.construct_et_plus_data")
