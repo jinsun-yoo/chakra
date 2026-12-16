@@ -72,9 +72,9 @@ void ETFeeder::build_index_dependancy_cache() {
       if (attr.name() == "is_cpu_op") {
         bool is_cpu_op = false;
         if (attr.value_case() == ChakraAttr::kBoolVal) {
-          bool is_cpu_op = attr.bool_val();
+          is_cpu_op = attr.bool_val();
         } else if (attr.value_case() == ChakraAttr::kInt32Val) {
-          bool is_cpu_op = attr.int32_val() == 1;
+          is_cpu_op = attr.int32_val() == 1;
         } else {
           assert(false);
         }
